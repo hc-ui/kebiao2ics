@@ -1,4 +1,4 @@
-import { parseWeeks, mondayOf, generateICS, countEvents, findConflicts } from "./ics.js";
+import { parseWeeks, mondayOf, generateICS, scheduledEventCount, findConflicts, normalizeBackup } from "./ics.js";
 
 const STORE_KEY = "kebiao2ics-v1";
 const DAY_NAMES = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
@@ -110,7 +110,10 @@ function renderSemester() {
 
 $("firstMonday").addEventListener("change", () => {
   const v = $("firstMonday").value;
-  if (!v) return;
+  if (!v) {
+    $("firstMonday").value = state.semester.firstMonday;
+    return;
+  }
   const snapped = mondayOf(v);
   state.semester.firstMonday = snapped;
   $("firstMonday").value = snapped;
@@ -198,7 +201,12 @@ $("delPeriod").addEventListener("click", () => {
 });
 document.querySelectorAll("[data-preset]").forEach((btn) => {
   btn.addEventListener("click", () => {
-    state.periods = PRESETS[btn.dataset.preset].map(([start, end]) => ({ start, end }));
+    const preset = PRESETS[btn.dataset.preset];
+    if (state.courses.some(c => c.endPeriod > preset.length)) {
+      alert(`有课程超过第 ${preset.length} 节，请先调整课程再切换作息表。`);
+      return;
+    }
+    state.periods = preset.map(([start, end]) => ({ start, end }));
     save();
     renderPeriods();
     refreshOutputs();
@@ -435,6 +443,7 @@ function renderPreview() {
   const box = $("preview");
   const empty = $("previewEmpty");
   if (!state.courses.length) {
+    $("scrollHint").hidden = true;
     box.hidden = true;
     empty.hidden = false;
     $("parityNote").hidden = true;
@@ -485,12 +494,30 @@ function renderPreview() {
     );
   }
   box.innerHTML = cells.join("");
+  updateScrollHint();
   $("parityNote").hidden = !hasParity;
 }
+
+function updateScrollHint() {
+  const box = $("preview");
+  $("scrollHint").hidden = box.hidden || box.scrollWidth <= box.clientWidth;
+}
+window.addEventListener("resize", updateScrollHint);
 
 // ---------------------------------------------------------------------------
 // 统计与生成
 // ---------------------------------------------------------------------------
+
+function calendarConfig() {
+  return {
+    calendarName: state.semester.calName || "我的课表",
+    firstMonday: state.semester.firstMonday,
+    periods: state.periods,
+    courses: state.courses,
+    alarmMinutes: state.semester.alarm,
+    adjustments: state.adjustments.filter(r => r.date),
+  };
+}
 
 function renderStats() {
   const el = $("stats");
@@ -498,7 +525,13 @@ function renderStats() {
     el.innerHTML = "还没有课程。添加课程或点上方「载入示例课表」试试。";
     return;
   }
-  const events = countEvents(state.courses);
+  let events;
+  try {
+    events = scheduledEventCount(calendarConfig());
+  } catch (err) {
+    el.textContent = err.message;
+    return;
+  }
   let minW = Infinity, maxW = 0;
   for (const c of state.courses) {
     try {
@@ -510,7 +543,7 @@ function renderStats() {
   const range = maxW ? `覆盖第 <b>${minW}–${maxW}</b> 周` : "";
   const adjCount = state.adjustments.filter((r) => r.date).length;
   const adjLabel = adjCount ? ` · 含 <b>${adjCount}</b> 条调休规则` : "";
-  let html = `共 <b>${state.courses.length}</b> 门课 · 将生成 <b>${events}</b> 个常规日程${adjLabel} · ${range}`;
+  let html = `共 <b>${state.courses.length}</b> 门课 · 将生成 <b>${events}</b> 个日程${adjLabel} · ${range}`;
 
   const conflicts = findConflicts(state.courses);
   if (conflicts.length) {
@@ -535,14 +568,7 @@ $("generate").addEventListener("click", () => {
   const err = $("genError");
   err.hidden = true;
   try {
-    const ics = generateICS({
-      calendarName: state.semester.calName || "我的课表",
-      firstMonday: state.semester.firstMonday,
-      periods: state.periods,
-      courses: state.courses,
-      alarmMinutes: state.semester.alarm,
-      adjustments: state.adjustments.filter((r) => r.date),
-    });
+    const ics = generateICS(calendarConfig());
     const safeName = (state.semester.calName || "课表").replace(/[\\/:*?"<>|]/g, "_");
     const blob = new Blob([ics], { type: "text/calendar;charset=utf-8" });
     const a = document.createElement("a");
@@ -579,18 +605,8 @@ $("importJson").addEventListener("change", async (e) => {
   const file = e.target.files[0];
   if (!file) return;
   try {
-    const s = JSON.parse(await file.text());
-    if (!s.semester || !Array.isArray(s.periods) || !Array.isArray(s.courses)) {
-      throw new Error("文件格式不对，请选择本站导出的备份文件");
-    }
-    // 防御手工编辑过的备份：数字字段统一转回 number
-    s.courses = s.courses.map((c) => ({
-      ...c,
-      day: Number(c.day),
-      startPeriod: Number(c.startPeriod),
-      endPeriod: Number(c.endPeriod),
-    }));
-    if (!Array.isArray(s.adjustments)) s.adjustments = [];
+    const s = normalizeBackup(JSON.parse(await file.text()));
+    if (state.courses.length && !confirm(`恢复将用备份中的 ${s.courses.length} 门课替换当前 ${state.courses.length} 门课和学期设置，继续？`)) return;
     state = s;
     save();
     exitEditMode();

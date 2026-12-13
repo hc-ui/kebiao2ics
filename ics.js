@@ -60,6 +60,14 @@ export function parseWeeks(pattern, maxWeek = 30) {
   return [...weeks].sort((x, y) => x - y);
 }
 
+function courseWeeks(value) {
+  if (!Array.isArray(value)) return parseWeeks(String(value));
+  if (value.some(w => !["number", "string"].includes(typeof w) || !/^\d+$/.test(String(w)))) {
+    throw new Error("周数列表只能包含整数");
+  }
+  return parseWeeks(value.join(","));
+}
+
 function pad2(n) {
   return String(n).padStart(2, "0");
 }
@@ -107,7 +115,7 @@ function icsEscape(s) {
     .replace(/\\/g, "\\\\")
     .replace(/;/g, "\\;")
     .replace(/,/g, "\\,")
-    .replace(/\r?\n/g, "\\n");
+    .replace(/\r\n?|\n/g, "\\n");
 }
 
 /** RFC 5545 行折叠：每行至多 75 字节，续行以空格开头。 */
@@ -168,8 +176,53 @@ function diffDays(a, b) {
   return Math.round((new Date(y2, m2 - 1, d2) - new Date(y1, m1 - 1, d1)) / 86400000);
 }
 
+function backupNumber(value) {
+  if (typeof value === "number") return value;
+  return typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : NaN;
+}
+
+/** 在写入本地存储前检查整份备份。兼容旧版字符串节次和缺失的调休列表。 */
+export function normalizeBackup(data) {
+  if (!data?.semester || !Array.isArray(data.periods) || !data.periods.length ||
+      !Array.isArray(data.courses) || !Array.isArray(data.adjustments ?? [])) {
+    throw new Error("备份格式不对，请选择本站导出的文件");
+  }
+  const { firstMonday, calName, alarm = 0 } = data.semester;
+  if (typeof calName !== "string") throw new Error("备份中的课表名称无效");
+  const semester = { firstMonday: mondayOf(parseYmd(firstMonday)), calName, alarm: backupNumber(alarm) };
+  if (![0, 5, 10, 15, 20, 30].includes(semester.alarm)) throw new Error("提醒分钟数无效");
+  const periods = data.periods.map((p, i) => {
+    const start = periodTime(data.periods, i + 1, "start");
+    const end = periodTime(data.periods, i + 1, "end");
+    if (end <= start) throw new Error(`第 ${i + 1} 节的结束时间必须晚于开始时间`);
+    const format = value => value.trim().replace(/^(\d):/, "0$1:");
+    return { start: format(p.start), end: format(p.end) };
+  });
+  const courses = data.courses.map((c, i) => {
+    if (typeof c?.name !== "string" || typeof (c.location ?? "") !== "string" ||
+        typeof (c.teacher ?? "") !== "string") throw new Error(`第 ${i + 1} 门课信息无效`);
+    const weeks = Array.isArray(c.weeks) ? courseWeeks(c.weeks).join(",") : String(c.weeks);
+    return {
+      ...c, day: backupNumber(c.day), startPeriod: backupNumber(c.startPeriod),
+      endPeriod: backupNumber(c.endPeriod), weeks,
+    };
+  });
+  const adjustments = (data.adjustments ?? []).map((r, i) => {
+    if (!r || !["off", "swap"].includes(r.mode)) throw new Error(`第 ${i + 1} 条调休规则无效`);
+    const date = r.date === "" ? "" : parseYmd(r.date);
+    if (r.mode === "off") return { date, mode: "off" };
+    const sourceDay = backupNumber(r.sourceDay);
+    if (!Number.isInteger(sourceDay) || sourceDay < 1 || sourceDay > 7) {
+      throw new Error(`第 ${i + 1} 条调休的来源星期无效`);
+    }
+    return { date, mode: "swap", sourceDay };
+  });
+  if (courses.length) planEvents({ firstMonday: semester.firstMonday, periods, courses, adjustments });
+  return { semester, periods, courses, adjustments };
+}
+
 /**
- * 生成 .ics 文件内容。
+ * 计算导出所需的日程，共用一套调休、去重和校验逻辑。
  *
  * @param {object} cfg
  * @param {string} cfg.calendarName  日历名称
@@ -179,9 +232,8 @@ function diffDays(a, b) {
  * @param {number} [cfg.alarmMinutes=0]  提前提醒分钟数，0 表示不提醒
  * @param {Array<{date:string,mode:"off"|"swap",sourceDay?:number}>} [cfg.adjustments=[]]
  *   节假日调休：mode="off" 当天停课；mode="swap" 当天改上 sourceDay（1-7）那天的课。
- * @returns {string} ics 文本
  */
-export function generateICS(cfg) {
+function planEvents(cfg) {
   const { calendarName = "我的课表", periods, courses, adjustments = [] } = cfg;
   if (!cfg.firstMonday) throw new Error("请先设置第一周周一的日期");
   if (!Array.isArray(periods) || !periods.length) throw new Error("作息时间表为空");
@@ -203,7 +255,7 @@ export function generateICS(cfg) {
     const date = parseYmd(rawDate);
     if (r.mode === "swap") {
       const sd = Number(r.sourceDay);
-      if (!(sd >= 1 && sd <= 7)) continue;
+      if (!Number.isInteger(sd) || sd < 1 || sd > 7) continue;
       ruleByDate.set(date, { mode: "swap", sourceDay: sd });
     } else if (r.mode === "off") {
       ruleByDate.set(date, { mode: "off" });
@@ -214,13 +266,13 @@ export function generateICS(cfg) {
   const prepared = courses.map((c, idx) => {
     if (!c.name || !String(c.name).trim()) throw new Error(`第 ${idx + 1} 门课程缺少名称`);
     const day = Number(c.day);
-    if (!(day >= 1 && day <= 7)) throw new Error(`课程「${c.name}」的星期无效`);
+    if (!Number.isInteger(day) || day < 1 || day > 7) throw new Error(`课程「${c.name}」的星期无效`);
     const sp = Number(c.startPeriod);
     const ep = Number(c.endPeriod);
-    if (!(sp >= 1 && ep >= sp && ep <= periods.length)) {
+    if (!Number.isInteger(sp) || !Number.isInteger(ep) || !(sp >= 1 && ep >= sp && ep <= periods.length)) {
       throw new Error(`课程「${c.name}」的节次超出作息表范围（共 ${periods.length} 节）`);
     }
-    const weeks = Array.isArray(c.weeks) ? c.weeks : parseWeeks(String(c.weeks));
+    const weeks = courseWeeks(c.weeks);
     const startT = periodTime(periods, sp, "start");
     const endT = periodTime(periods, ep, "end");
     if (endT <= startT) {
@@ -287,6 +339,17 @@ export function generateICS(cfg) {
     }
   }
 
+  return { events, calendarName, alarmMinutes };
+}
+
+/** 按实际导出规则统计停课、补课后的日程数。 */
+export function scheduledEventCount(cfg) {
+  return planEvents(cfg).events.length;
+}
+
+/** 生成 .ics 文本。 */
+export function generateICS(cfg) {
+  const { events, calendarName, alarmMinutes } = planEvents(cfg);
   events.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
 
   const now = new Date();
@@ -353,7 +416,7 @@ export function generateICS(cfg) {
 export function findConflicts(courses) {
   const parsed = courses.map((c) => {
     try {
-      return new Set(Array.isArray(c.weeks) ? c.weeks : parseWeeks(String(c.weeks)));
+      return new Set(courseWeeks(c.weeks));
     } catch {
       return null;
     }
@@ -378,7 +441,7 @@ export function countEvents(courses) {
   let n = 0;
   for (const c of courses) {
     try {
-      n += (Array.isArray(c.weeks) ? c.weeks : parseWeeks(String(c.weeks))).length;
+      n += courseWeeks(c.weeks).length;
     } catch {
       /* 忽略未填完整的课程 */
     }
