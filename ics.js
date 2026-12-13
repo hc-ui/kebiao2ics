@@ -21,7 +21,7 @@ export function parseWeeks(pattern, maxWeek = 30) {
   if (typeof pattern !== "string" || !pattern.trim()) {
     throw new Error("周数不能为空，例如：1-16");
   }
-  const raw = pattern.trim();
+  const raw = pattern.trim().normalize("NFKC");
   if (/^(全周|全部|每周|全程)$/.test(raw)) {
     return Array.from({ length: 16 }, (_, i) => i + 1);
   }
@@ -35,6 +35,7 @@ export function parseWeeks(pattern, maxWeek = 30) {
   }
   const cleaned = raw
     .replace(/[第周\s]/g, "")
+    .replace(/\(([单双])\)/g, "$1")
     .replace(/[至到－]/g, "-")
     .replace(/[，、;；]/g, ",");
   const weeks = new Set();
@@ -281,7 +282,7 @@ function planEvents(cfg) {
       );
     }
     return {
-      name: c.name,
+      index: idx, name: c.name,
       location: c.location || "",
       teacher: c.teacher && String(c.teacher).trim() ? String(c.teacher).trim() : "",
       day, sp, ep, weeks, startT, endT,
@@ -308,6 +309,7 @@ function planEvents(cfg) {
       if (p.teacher) descParts.push(`教师：${p.teacher}`);
       descParts.push(`第${w}周 星期${DAY_CN[p.day]} ${p.periodLabel}`);
       pushEvent(`kb2ics-${hashText(p.name)}-d${p.day}-p${p.sp}-${p.ep}-w${w}`, {
+        courseIndex: p.index, date,
         start: `${dt}T${p.startT}`,
         end: `${dt}T${p.endT}`,
         summary: p.name,
@@ -330,6 +332,7 @@ function planEvents(cfg) {
       if (p.teacher) descParts.push(`教师：${p.teacher}`);
       descParts.push(`调休：本日按星期${DAY_CN[rule.sourceDay]}课表上课（第${w}周 ${p.periodLabel}）`);
       pushEvent(`kb2ics-${hashText(p.name)}-adj${dt}-p${p.sp}-${p.ep}`, {
+        courseIndex: p.index, date,
         start: `${dt}T${p.startT}`,
         end: `${dt}T${p.endT}`,
         summary: p.name,
@@ -339,7 +342,20 @@ function planEvents(cfg) {
     }
   }
 
-  return { events, calendarName, alarmMinutes };
+  return { events, calendarName, alarmMinutes, firstMonday, ruleByDate };
+}
+
+/** 按真实导出日期分组，保留课程原下标，预览中的颜色和列表一致。 */
+export function scheduledWeek(cfg, week) {
+  if (!Number.isInteger(week) || week < 1 || week > 30) throw new Error("请选择第 1–30 周");
+  const { events, firstMonday, ruleByDate } = planEvents(cfg);
+  const days = Array.from({ length: 7 }, (_, i) => {
+    const date = addDays(firstMonday, (week - 1) * 7 + i);
+    return { date, day: i + 1, rule: ruleByDate.get(date), courses: [] };
+  });
+  const byDate = new Map(days.map(d => [d.date, d.courses]));
+  for (const ev of events) byDate.get(ev.date)?.push(ev.courseIndex);
+  return days;
 }
 
 /** 按实际导出规则统计停课、补课后的日程数。 */

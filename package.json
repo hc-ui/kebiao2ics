@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "lint": "node --check ics.js && node --check app.js"
+    "lint": "node --check ics.js && node --check course-import.js && node --check app.js"
   },
   "license": "MIT"
 }

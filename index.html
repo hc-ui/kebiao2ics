@@ -19,13 +19,13 @@
     <div>
       <h1>课表转日历</h1>
       <p class="tagline">把大学课程表变成手机日历文件（.ics）——iPhone、安卓、Apple Watch、电脑日历都能导入。<br>
-      支持<b>单双周</b>、<b>分段周数</b>、<b>自定义作息</b>、<b>上课提醒</b>。<b>纯网页本地运行，课表不会上传到任何服务器。</b></p>
+      支持 <b>Excel / WPS 批量粘贴</b>、单双周、调休和上课提醒。课表在浏览器本地处理。</p>
     </div>
     <div class="gh">
       <a href="https://github.com/hc-ui/kebiao2ics" target="_blank" rel="noopener">GitHub 开源</a>
-      <a href="https://github.com/hc-ui/kebiao2ics" target="_blank" rel="noopener"><img src="https://img.shields.io/github/stars/hc-ui/kebiao2ics?style=social" alt="GitHub stars" height="20"></a>
     </div>
   </header>
+  <div id="storageNote" class="conflict-warn" role="alert" hidden>当前浏览器无法保存课表，关闭页面前请在第 4 步备份课表配置。</div>
 
   <section class="card" id="semesterCard">
     <h2><span class="step">1</span>学期设置</h2>
@@ -69,12 +69,32 @@
       <div class="btns">
         <button type="button" class="mini" id="addAdjust">+ 添加一条调休</button>
       </div>
-      <p class="note">调休写进生成的日历文件：停课日不排课，换课日按所选星期的课表排当周的课。上方课表预览仍显示常规每周安排。</p>
+      <p class="note">停课日不排课，换课日按所选星期的课表排当周的课。第 3 步选择具体周次即可核对结果。</p>
     </details>
   </section>
 
   <section class="card">
     <h2><span class="step">2</span>添加课程</h2>
+    <details id="bulk">
+      <summary>从 Excel / WPS 批量粘贴课程</summary>
+      <p class="note" id="bulkGuide">每行一次上课安排，列顺序为课程名、星期、节次、周数、地点、老师。后两列可省略。带表头可调整列顺序，也支持 CSV。</p>
+      <div class="btns"><label for="bulkText">粘贴表格</label>
+        <a href="assets/course-template.csv" id="bulkTemplate" download="课程导入模板.csv">下载 CSV 模板</a>
+      </div>
+      <textarea id="bulkText" rows="5" aria-describedby="bulkGuide" spellcheck="false"
+        placeholder="自动控制原理&#9;周一&#9;1-2&#9;1-16&#9;教一 203&#9;陈老师"></textarea>
+      <div class="btns">
+        <button type="button" id="bulkPreview" class="primary">预览导入</button>
+        <button type="button" id="bulkExample">填入示例</button>
+        <button type="button" id="bulkCancel" class="ghost">取消</button>
+      </div>
+      <div id="bulkResult" role="status" aria-live="polite"></div>
+      <button type="button" id="bulkApply" class="primary" hidden>确认添加</button>
+    </details>
+    <div id="bulkDone" class="btns" hidden>
+      <span id="bulkMessage" role="status"></span>
+      <button type="button" class="mini" id="bulkUndo">撤销本次导入</button>
+    </div>
     <form id="courseForm" autocomplete="off">
       <div class="row3">
         <label>课程名 <span class="req">*</span>
@@ -115,9 +135,16 @@
 
   <section class="card">
     <h2><span class="step">3</span>课表预览 <small id="scrollHint" hidden>左右滑动查看整周</small></h2>
+    <div id="weekTools" class="btns" hidden>
+      <label for="previewWeek">查看</label>
+      <select id="previewWeek"><option value="0">常规课表</option></select>
+      <button type="button" id="prevWeek" class="mini">上一周</button>
+      <button type="button" id="nextWeek" class="mini">下一周</button>
+      <span id="weekLabel" role="status"></span>
+    </div>
     <div id="previewEmpty" class="placeholder">添加课程后这里会显示一周课表。</div>
     <div id="preview" class="preview" hidden></div>
-    <p class="note" id="parityNote" hidden>标「单」「双」的课程只在单/双周上课，生成的日历会自动排对，请放心。</p>
+    <p class="note" id="parityNote" hidden>标「单」「双」的课程只在单周或双周上课。切换到具体周次可核对日期。</p>
   </section>
 
   <section class="card">

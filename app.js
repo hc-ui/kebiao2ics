@@ -1,4 +1,5 @@
-import { parseWeeks, mondayOf, generateICS, scheduledEventCount, findConflicts, normalizeBackup } from "./ics.js";
+import { parseWeeks, mondayOf, generateICS, scheduledEventCount, scheduledWeek, findConflicts, normalizeBackup } from "./ics.js";
+import { courseKey, exampleTable, previewCourses } from "./course-import.js";
 
 const STORE_KEY = "kebiao2ics-v1";
 const DAY_NAMES = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
@@ -77,12 +78,21 @@ function loadState() {
 
 let state = loadState();
 let editIndex = -1;
+let staged = null;
+let lastImport = null;
 
 function save() {
+  if (staged) resetImport("课表设置已更改，请重新预览。");
+  if (lastImport && (state.courses.length !== lastImport.after.length ||
+      state.courses.some((c, i) => c !== lastImport.after[i]))) {
+    lastImport = null;
+    $("bulkDone").hidden = true;
+  }
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(state));
+    $("storageNote").hidden = true;
   } catch {
-    /* 隐私模式或存储被禁用时，数据仅在本次会话内有效，不影响生成功能 */
+    $("storageNote").hidden = false;
   }
 }
 
@@ -221,7 +231,7 @@ function renderAdjustments() {
   const box = $("adjustList");
   if (!state.adjustments.length) {
     box.innerHTML = '<p class="note" style="margin:6px 0">还没有调休规则。放假停课、节后补课都在这里配置。</p>';
-    renderStats();
+    refreshOutputs();
     return;
   }
   const dayOpts = (sel) =>
@@ -246,7 +256,7 @@ function renderAdjustments() {
     row.querySelector(".adate").addEventListener("change", (e) => {
       state.adjustments[i].date = e.target.value;
       save();
-      renderStats();
+      refreshOutputs();
     });
     row.querySelector(".amode").addEventListener("change", (e) => {
       const v = e.target.value;
@@ -256,7 +266,7 @@ function renderAdjustments() {
         state.adjustments[i] = { date: state.adjustments[i].date, mode: "swap", sourceDay: Number(v) };
       }
       save();
-      renderStats();
+      refreshOutputs();
     });
     row.querySelector(".adel").addEventListener("click", () => {
       state.adjustments.splice(i, 1);
@@ -264,7 +274,7 @@ function renderAdjustments() {
       renderAdjustments();
     });
   });
-  renderStats();
+  refreshOutputs();
 }
 
 $("addAdjust").addEventListener("click", () => {
@@ -336,6 +346,11 @@ $("courseForm").addEventListener("submit", (e) => {
     endPeriod: ep,
     weeks: weeksStr,
   };
+  const id = courseKey(course);
+  if (state.courses.some((c, index) => index !== editIndex && courseKey(c) === id)) {
+    alert("这门课已在课表中，星期、节次、周次、地点和老师都相同。");
+    return;
+  }
   if (editIndex >= 0) {
     state.courses[editIndex] = course;
   } else {
@@ -377,9 +392,96 @@ $("courseCancel").addEventListener("click", () => {
   renderCourses();
 });
 
+// 批量导入只追加课程。保留单门课编辑框和当前作息，不覆盖未提交的输入。
+function resetImport(message = "") {
+  staged = null;
+  $("bulkResult").textContent = message;
+  $("bulkApply").hidden = true;
+}
+
+$("bulkText").addEventListener("input", () => resetImport());
+$("bulkCancel").onclick = () => {
+  resetImport();
+  $("bulk").open = false;
+};
+$("bulkExample").onclick = () => {
+  if ($("bulkText").value.trim() && !confirm("使用示例替换粘贴区内的文字？当前课表保持不变。")) return;
+  $("bulkText").value = exampleTable;
+  resetImport();
+  $("bulkText").focus();
+};
+
+$("bulkPreview").onclick = () => {
+  resetImport();
+  const box = $("bulkResult");
+  try {
+    const text = $("bulkText").value;
+    const { additions, lineNumbers, duplicates, errors, conflicts, ignored } = previewCourses(text, state);
+    const rows = additions.map((c, i) => {
+      const detail = [DAY_NAMES[c.day], "第 " + c.startPeriod +
+        (c.startPeriod === c.endPeriod ? "" : "–" + c.endPeriod) + " 节",
+        c.weeks + " · 共 " + parseWeeks(c.weeks).length + " 周", c.location, c.teacher].filter(Boolean);
+      return "<li><b>第 " + lineNumbers[i] + " 行　" + esc(c.name) + "</b><span>" +
+        esc(detail.join("　")) + "</span></li>";
+    });
+    const messages = errors.map(e => '<li class="error">第 ' + e.line + " 行 · " + esc(e.message) + "</li>");
+    for (const d of duplicates) messages.push("<li>第 " + d.line + " 行 · " + esc(d.name) +
+      " 与" + d.source + "重复，跳过</li>");
+    let summary = "可添加 " + additions.length + " 门 · 跳过 " + duplicates.length +
+      " 条重复 · " + errors.length + " 行有误";
+    if (ignored) summary += " · 忽略 " + ignored + " 个未识别列";
+    if (errors.length) summary += "。请修改后重新预览，当前课表未变。";
+    const warnings = conflicts.slice(0, 4).map(c => "第 " + c.line + " 行「" + c.name + "」与「" +
+      c.other + "」在第 " + c.weeks.join("、") + " 周重叠。");
+    if (conflicts.length > 4) warnings.push("另有 " + (conflicts.length - 4) + " 处重叠。");
+    box.innerHTML = "<p><b>" + summary + "</b></p>" +
+      (warnings.length ? '<p class="conflict-warn">' + esc(warnings.join(" ")) + "</p>" : "") +
+      "<ul>" + messages.concat(rows).join("") + "</ul>";
+    if (errors.length || !additions.length) return;
+    const total = scheduledEventCount({ ...calendarConfig(), courses: state.courses.concat(additions) });
+    staged = { text, additions };
+    $("bulkApply").textContent = "确认添加 " + additions.length + " 门（共 " + total + " 个日程）";
+    $("bulkApply").hidden = false;
+  } catch (err) {
+    box.innerHTML = '<p class="error">' + esc(err.message) + "</p>";
+  }
+};
+
+$("bulkApply").onclick = () => {
+  if (!staged || staged.text !== $("bulkText").value) return resetImport("请重新预览。");
+  const before = state.courses;
+  state.courses = before.concat(staged.additions);
+  lastImport = { before, after: state.courses.slice(), text: staged.text };
+  $("bulkMessage").textContent = "已添加 " + staged.additions.length + " 门课程";
+  $("bulkDone").hidden = false;
+  $("bulkText").value = "";
+  $("bulk").open = false;
+  resetImport();
+  save();
+  renderCourses();
+  refreshOutputs();
+};
+
+$("bulkUndo").onclick = () => {
+  if (!lastImport) return;
+  if (editIndex >= lastImport.before.length) {
+    if (!confirm("正在编辑本次导入的课程，撤销会丢弃未保存的修改。继续吗？")) return;
+    exitEditMode();
+  }
+  state.courses = lastImport.before;
+  if (!$("bulkText").value.trim()) $("bulkText").value = lastImport.text;
+  $("bulk").open = true;
+  save();
+  renderCourses();
+  refreshOutputs();
+};
+
 $("loadSample").addEventListener("click", () => {
-  if (state.courses.length && !confirm("载入示例会追加 7 门示例课程，继续？")) return;
-  state.courses.push(...SAMPLE_COURSES.map((c) => ({ ...c })));
+  const seen = new Set(state.courses.map(courseKey));
+  const sample = SAMPLE_COURSES.filter(c => !seen.has(courseKey(c)));
+  if (!sample.length) return alert("示例课程已全部添加。");
+  if (state.courses.length && !confirm("载入示例会追加 " + sample.length + " 门课程，继续？")) return;
+  state.courses.push(...sample.map(c => ({ ...c })));
   save();
   renderCourses();
   refreshOutputs();
@@ -407,10 +509,10 @@ function renderCourses() {
   ul.innerHTML = view
     .map(({ c, i }) => {
       const [, deep] = courseColor(i);
-      let weeksLabel = `第${c.weeks}周`;
+      let weeksLabel = String(c.weeks);
       try {
         const w = parseWeeks(c.weeks);
-        weeksLabel = `第${c.weeks}周 · 共${w.length}次`;
+        weeksLabel += (/周$/.test(weeksLabel) ? "" : "周") + " · 共 " + w.length + " 次";
       } catch { /* 显示原文 */ }
       return `
       <li class="course-item${i === editIndex ? " editing" : ""}" style="--cc:${deep}">
@@ -439,63 +541,101 @@ function renderCourses() {
 // 课表预览
 // ---------------------------------------------------------------------------
 
+const weekPicker = $("previewWeek");
+for (let w = 1; w <= 30; w++) weekPicker.add(new Option("第 " + w + " 周", w));
+weekPicker.onchange = () => renderPreview();
+$("prevWeek").onclick = () => {
+  weekPicker.selectedIndex = Math.max(0, weekPicker.selectedIndex - 1);
+  renderPreview();
+};
+$("nextWeek").onclick = () => {
+  weekPicker.selectedIndex = Math.min(30, weekPicker.selectedIndex + 1);
+  renderPreview();
+};
+
 function renderPreview() {
   const box = $("preview");
   const empty = $("previewEmpty");
-  if (!state.courses.length) {
-    $("scrollHint").hidden = true;
-    box.hidden = true;
-    empty.hidden = false;
-    $("parityNote").hidden = true;
-    return;
+  $("weekTools").hidden = !state.courses.length;
+  $("scrollHint").hidden = true;
+  $("parityNote").hidden = true;
+  box.hidden = true;
+  empty.hidden = false;
+  empty.textContent = "添加课程后这里会显示一周课表。";
+  if (!state.courses.length) return;
+
+  const week = Number(weekPicker.value);
+  $("prevWeek").disabled = !week;
+  $("nextWeek").disabled = week >= 30;
+  let dates = null;
+  let slots = [];
+  if (week) {
+    try {
+      dates = scheduledWeek(calendarConfig(), week);
+    } catch (err) {
+      empty.textContent = err.message;
+      $("weekLabel").textContent = "";
+      return;
+    }
+    slots = dates.flatMap(d => d.courses.map(idx => ({ ...state.courses[idx], day: d.day, idx })));
+    $("weekLabel").textContent = dates[0].date + " 至 " + dates[6].date + " · " + slots.length + " 个日程";
+  } else {
+    slots = state.courses.map((c, idx) => ({ ...c, idx }));
+    $("weekLabel").textContent = "选择具体周次，查看停课和补课后的实际安排。";
   }
   empty.hidden = true;
   box.hidden = false;
 
-  const hasWeekend = state.courses.some((c) => c.day >= 6);
-  const days = hasWeekend ? 7 : 5;
-  const maxP = Math.max(4, ...state.courses.map((c) => c.endPeriod));
-
-  box.style.gridTemplateColumns = `52px repeat(${days}, minmax(84px, 1fr))`;
-  box.style.gridTemplateRows = `30px repeat(${maxP}, 46px)`;
-
+  const days = (dates || slots.some(c => c.day >= 6)) ? 7 : 5;
+  const maxP = Math.max(4, ...slots.map(c => c.endPeriod));
+  box.style.gridTemplateColumns = "52px repeat(" + days + ", minmax(84px, 1fr))";
+  box.style.gridTemplateRows = (dates ? "56px" : "30px") + " repeat(" + maxP + ", minmax(46px,auto))";
   const cells = [];
   for (let d = 1; d <= days; d++) {
-    cells.push(`<div class="pv-head" style="grid-column:${d + 1};grid-row:1">${DAY_NAMES[d]}</div>`);
+    const date = dates?.[d - 1];
+    const r = date?.rule;
+    const status = r ? (r.mode === "off" ? "停课" : "按" + DAY_NAMES[r.sourceDay] + "上课") : "";
+    const title = DAY_NAMES[d] + (date ? " " + date.date.slice(5).replace("-", "/") : "");
+    cells.push('<div class="pv-head' + (r ? " changed" : "") + '" style="grid-column:' +
+      (d + 1) + ';grid-row:1">' + title + (status ? "<small>" + status + "</small>" : "") + "</div>");
   }
   for (let p = 1; p <= maxP; p++) {
     const t = state.periods[p - 1];
-    cells.push(
-      `<div class="pv-time" style="grid-column:1;grid-row:${p + 1}"><b>${p}</b>${t ? `<span>${esc(t.start)}</span>` : ""}</div>`
-    );
+    cells.push('<div class="pv-time" style="grid-column:1;grid-row:' + (p + 1) + '"><b>' +
+      p + "</b>" + (t ? "<span>" + esc(t.start) + "</span>" : "") + "</div>");
   }
 
-  // 同一格子（同天同节次区间）的课程合并显示（如单双周交替的两门课）
-  const groups = new Map();
-  state.courses.forEach((c, i) => {
-    if (c.day > days) return;
-    const key = `${c.day}-${c.startPeriod}-${c.endPeriod}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push({ ...c, idx: i });
-  });
-  let hasParity = false;
-  for (const list of groups.values()) {
-    const first = list[0];
-    const [bg, deep] = courseColor(first.idx);
-    const inner = list
-      .map((c) => {
-        const parity = /单/.test(c.weeks) ? "（单周）" : /双/.test(c.weeks) ? "（双周）" : "";
-        if (parity) hasParity = true;
-        return `<span class="n">${esc(c.name)}${parity}</span>${c.location ? `<span class="l">${esc(c.location)}</span>` : ""}`;
-      })
-      .join("");
-    cells.push(
-      `<div class="pv-block" style="grid-column:${first.day + 1};grid-row:${first.startPeriod + 1} / ${first.endPeriod + 2};background:${bg};color:${deep}">${inner}</div>`
-    );
+  // Stack intersecting intervals in the same column instead of painting one over another.
+  const groups = [];
+  for (const c of slots.sort((a, b) => a.day - b.day || a.startPeriod - b.startPeriod)) {
+    const last = groups[groups.length - 1];
+    if (last && c.day === last.day && c.startPeriod <= last.end) {
+      last.courses.push(c);
+      last.end = Math.max(last.end, c.endPeriod);
+    } else {
+      groups.push({ day: c.day, start: c.startPeriod, end: c.endPeriod, courses: [c] });
+    }
+  }
+  for (const group of groups) {
+    const blocks = group.courses.map(c => {
+      const [bg, deep] = courseColor(c.idx);
+      const info = [c.location];
+      if (group.courses.length > 1) info.push("第" + c.startPeriod +
+        (c.startPeriod === c.endPeriod ? "" : "–" + c.endPeriod) + "节");
+      if (!dates) info.push(c.weeks + (/周$/.test(c.weeks) ? "" : "周"));
+      return '<div class="pv-block" style="background:' + bg + ";color:" + deep + '"><span class="n">' +
+        esc(c.name) + '</span><span class="l">' + esc(info.filter(Boolean).join(" · ")) + "</span></div>";
+    });
+    cells.push('<div class="pv-stack" style="grid-column:' + (Number(group.day) + 1) +
+      ";grid-row:" + (Number(group.start) + 1) + " / " + (Number(group.end) + 2) + '">' + blocks.join("") + "</div>");
   }
   box.innerHTML = cells.join("");
+  if (dates && !slots.length) {
+    empty.textContent = "这周没有排课。";
+    empty.hidden = false;
+  }
   updateScrollHint();
-  $("parityNote").hidden = !hasParity;
+  $("parityNote").hidden = !!dates || !slots.some(c => /单|双/.test(c.weeks));
 }
 
 function updateScrollHint() {
@@ -614,7 +754,6 @@ $("importJson").addEventListener("change", async (e) => {
     renderPeriods();
     renderCourses();
     renderAdjustments();
-    refreshOutputs();
   } catch (err) {
     alert(`恢复失败：${err.message}`);
   } finally {
@@ -635,4 +774,3 @@ renderSemester();
 renderPeriods();
 renderCourses();
 renderAdjustments();
-refreshOutputs();
